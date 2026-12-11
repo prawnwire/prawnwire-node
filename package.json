@@ -1,6 +1,6 @@
 {
   "name": "prawnwire",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency TypeScript client for the Prawnwire email send API.",
   "keywords": [
     "prawnwire",
@@ -51,7 +51,7 @@
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run --maxWorkers=3"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",

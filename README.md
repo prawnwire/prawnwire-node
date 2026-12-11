@@ -64,15 +64,96 @@ for (const [index, result] of results.entries()) {
 
 | Call | Does | Key scope |
 |---|---|---|
-| `emails.list({ count, offset, status, recipient, fromEmail, tag, subject })` | Page of sent and queued messages: `{ totalCount, messages }` | `email:read` |
+| `emails.list({ count, offset, status, recipient, fromEmail, tag, subject, fromDate, toDate, messageStream })` | Page of sent and queued messages: `{ totalCount, messages }` | `email:read` |
 | `emails.get(id)` | One message with bodies and delivery events | `email:read` |
-| `suppressions.list()` | Addresses the organization will not send to | `email:read` |
+| `suppressions.list({ reason, origin, fromDate, toDate, emailAddress })` | Addresses the organization will not send to, optionally filtered | `email:read` |
+| `suppressions.create(addresses)` | Suppress up to 50 addresses by hand | `email:send` |
 | `suppressions.delete(addresses)` | Reactivate addresses | `email:send` |
 | `domains.list()` | The organization's domains | `domains:read` |
 | `members.list()` | The organization's members | `members:read` |
-| `me()` | The organization and key you are authenticated as | none |
+| `plans.list()` | The public plans and Newsletters tiers | none |
+| `me()` | The organization and key you are authenticated as, with its allowed IPs and domains | none |
 
 Outputs are camelCase: `messageId`, `submittedAt`, `to`, `message`, `totalCount`, `receivedAt`. The agent mailbox calls below use `{ error: { code, message } }` errors and snake_case on the wire, and are camelCase here too.
+
+`fromDate` and `toDate` take a day (`'2026-10-01'`), a timestamp string or a `Date`, which is sent as ISO 8601 in UTC.
+The keys inside `metadata` and a contact's `fields` are yours and are never renamed.
+
+## Broadcast sending
+
+Set `messageStream: 'broadcast'` to send newsletter mail to a subscriber. The organization needs Newsletters
+turned on, and the message should carry an unsubscribe link. The answer also has `messageStream` and one
+`recipientResults` entry per recipient. `emails.list({ messageStream: 'broadcast' })` lists the newsletter
+messages, one per recipient.
+
+```ts
+const sent = await prawnwire.emails.send({
+  from: 'Example News <hello@news.example.com>',
+  to: 'grace@example.org',
+  subject: 'December update',
+  html: '<p>News.</p><p>{{{ pm:unsubscribe }}}</p>',
+  messageStream: 'broadcast',
+})
+console.log(sent.recipientResults)
+```
+
+A broadcast that no recipient accepts (for example a recipient who unsubscribed) throws a `PrawnwireError`
+with the first recipient's code, such as `406`.
+
+## Newsletter contacts
+
+Needs a key with `contacts:read` or `contacts:write`, and Newsletters turned on.
+
+```ts
+const { created, contact } = await prawnwire.contacts.upsert({
+  email: 'grace@example.org',
+  name: 'Grace Example',
+  tags: ['customer'],
+  fields: { plan: 'pro', seats: 3 },
+  lists: [listId],
+  consentStatement: 'Ticked the newsletter box at checkout', // required for a new contact
+})
+
+const page = await prawnwire.contacts.list({ status: 'subscribed', tag: 'customer', limit: 50 })
+const found = await prawnwire.contacts.list({ email: 'grace@example.org' }) // exact lookup, page.total is null
+```
+
+Someone who unsubscribed, bounced or complained is never resubscribed: the API answers code `1241`.
+
+| Call | Does | Key scope |
+|---|---|---|
+| `contacts.upsert(input)` | Create or update by email: `{ created, contact }` | `contacts:write` |
+| `contacts.list({ email, limit, offset, status, tag })` | A page `{ contacts, total }`, or one exact lookup by `email` | `contacts:read` |
+| `contacts.recent({ event, limit })` | The newest `subscribed` or `unsubscribed` contacts | `contacts:read` |
+| `contacts.get(contactId)` | One contact with its list ids | `contacts:read` |
+| `contacts.addTag({ email, tag })` | Add a tag to a subscribed contact | `contacts:write` |
+| `contacts.removeTag({ email, tag })` | Remove a tag | `contacts:write` |
+| `lists.list()` | The organization's lists | `contacts:read` |
+| `fields.list()` | The contact fields | `contacts:read` |
+| `tags.list()` | Every tag with its contact count | `contacts:read` |
+| `hooks.create({ event, targetUrl })` | Subscribe an `https://` endpoint to one Newsletters event; the `secret` is in this answer only | `contacts:write` |
+| `hooks.delete(hookId)` | Delete an endpoint | `contacts:write` |
+
+## Webhook signatures
+
+Prawnwire signs every webhook delivery with `Prawnwire-Signature: t=<unix seconds>,v1=<hex>`. Check it on the
+raw request body, before parsing the JSON. `webhooks.verifySignature` makes no network call, never throws and
+compares in constant time:
+
+```ts
+import { webhooks } from 'prawnwire'
+
+// rawBody is the body exactly as received: a string or bytes, not a parsed and re-serialised object.
+const valid = webhooks.verifySignature(rawBody, request.headers['prawnwire-signature'] ?? '', process.env.PRAWNWIRE_WEBHOOK_SECRET!, {
+  toleranceSeconds: 300, // default
+})
+if (!valid) return new Response('invalid signature', { status: 400 })
+```
+
+The secret is the whole `whsec_...` value an endpoint was created with (`agentWebhooks.create` or
+`hooks.create` return it once). A signature older or newer than `toleranceSeconds` is refused; `now` (Unix
+seconds) can be passed in tests. The check is plain JavaScript, so it works on every runtime. The event body
+is typed as `WebhookEvent`; its `id` is the same on every retry, so use it to drop a repeated delivery.
 
 ## Agent mailboxes
 
@@ -134,9 +215,8 @@ await prawnwire.agentMailboxes.messages.send('support-agent@example.com', {
 
 Refusals are `PrawnwireError`s whose `code` is the API's string code: `daily_cap`, `thread_cap`,
 `allowance`, `paused`, `receive_only`, `loop_guard`, `recipient_blocked`, `recipient_not_allowed`,
-`quota_throwaways`, `mailbox_not_ready`, `not_found` and the rest listed in the docs. This package does not
-verify webhook signatures; the docs show how to check `Prawnwire-Signature`
-([Webhooks](https://docs.prawnwire.com/agents/webhooks/#verify-the-signature)).
+`quota_throwaways`, `mailbox_not_ready`, `not_found` and the rest listed in the docs. Agent webhook
+deliveries are signed like every other delivery: see [Webhook signatures](#webhook-signatures).
 
 ## Errors
 
@@ -166,7 +246,8 @@ try {
 
 Client codes: `missing_api_key` (no key passed and `PRAWNWIRE_API_KEY` unset), `network_error`, `timeout`
 (default 30 seconds, set `timeoutMs`), `invalid_response` and `http_error` (an answer that is not the API's JSON).
-The client does not retry on its own.
+The client does not retry on its own: a send has no idempotency key, so a retry after a timeout could send the mail twice.
+Every request carries `User-Agent: prawnwire-node/<version>`.
 
 ## Test keys
 

@@ -41,6 +41,9 @@ export interface Attachment {
   contentId?: string
 }
 
+/** `outbound` is transactional mail (the default). `broadcast` is newsletter mail to subscribers. */
+export type MessageStream = 'outbound' | 'broadcast'
+
 /** A message to send. Provide `text`, `html`, or both. */
 export interface EmailMessage {
   /** Sender on one of your verified domains, e.g. `"Ada <ada@example.com>"`. */
@@ -61,6 +64,20 @@ export interface EmailMessage {
   attachments?: readonly Attachment[]
   /** Accepted and ignored by the API until open tracking ships. */
   trackOpens?: boolean
+  /** `broadcast` sends newsletter mail and needs Newsletters turned on. Defaults to `outbound`. */
+  messageStream?: MessageStream
+}
+
+/** One recipient of a broadcast send. */
+export interface RecipientResult {
+  to: string
+  /** `0` when this recipient was accepted. */
+  errorCode: number
+  message: string
+  /** Only on an accepted recipient. */
+  messageId?: string
+  /** Only on an accepted recipient. */
+  submittedAt?: string
 }
 
 /** The answer to a message the API accepted. */
@@ -74,6 +91,10 @@ export interface SendResult {
   /** Always `0` for an accepted message. */
   errorCode: 0
   message: string
+  /** Only on a broadcast send. */
+  messageStream?: string
+  /** Only on a broadcast send: one entry per recipient. */
+  recipientResults?: RecipientResult[]
 }
 
 /** One accepted message in a batch. */
@@ -92,7 +113,11 @@ export interface BatchRefused {
 /** The answer for one message of a batch, in the order sent. */
 export type BatchResult = BatchSent | BatchRefused
 
-export type OutboundStatus = 'queued' | 'sent' | 'failed'
+/** `processed` is the API's alias of `sent`. */
+export type OutboundStatus = 'queued' | 'sent' | 'processed' | 'failed'
+
+/** A day (`2026-10-01`), a timestamp string, or a `Date`, which is sent as ISO 8601 in UTC. */
+export type DateFilter = string | Date
 
 /** Filters for `emails.list`. */
 export interface ListEmailsFilters {
@@ -105,6 +130,12 @@ export interface ListEmailsFilters {
   fromEmail?: string
   tag?: string
   subject?: string
+  /** Inclusive lower bound on submission time. */
+  fromDate?: DateFilter
+  /** Inclusive upper bound. A bare day runs to the end of that UTC day. */
+  toDate?: DateFilter
+  /** `outbound` (the default) or `broadcast`, which lists newsletter messages one per recipient. */
+  messageStream?: MessageStream
 }
 
 export interface EmailAddress {
@@ -127,6 +158,8 @@ export interface EmailSummary {
   /** Every recipient address across To, Cc and Bcc. */
   recipients: string[]
   receivedAt: string
+  /** The names of the attached files. */
+  attachments: string[]
   trackOpens: boolean
   trackLinks: string
   metadata: Record<string, string>
@@ -145,7 +178,6 @@ export interface EmailEvent {
 export interface EmailDetails extends EmailSummary {
   textBody: string
   htmlBody: string
-  attachments: string[]
   events: EmailEvent[]
 }
 
@@ -161,6 +193,18 @@ export interface Suppression {
   /** `"Recipient"`, `"Customer"` or `"Admin"`. */
   origin: string
   createdAt: string
+}
+
+/** Filters for `suppressions.list`. They combine with AND. */
+export interface ListSuppressionsFilters {
+  reason?: 'HardBounce' | 'ManualSuppression'
+  origin?: 'Recipient' | 'Customer' | 'Admin'
+  /** Suppressions created at or after this day or timestamp. */
+  fromDate?: DateFilter
+  /** Suppressions created at or before this. A bare day runs to the end of that UTC day. */
+  toDate?: DateFilter
+  /** One address, compared without regard to case. */
+  emailAddress?: string
 }
 
 export interface SuppressionDeletion {
@@ -187,7 +231,225 @@ export interface Member {
 /** The organization and API key the client is authenticated as. */
 export interface Me {
   org: { id: string; name: string; slug: string }
-  key: { id: string; name: string; prefix: string; scopes: string[]; test: boolean }
+  key: {
+    id: string
+    name: string
+    prefix: string
+    scopes: string[]
+    test: boolean
+    /** Addresses the key may be used from. Empty when it is not limited. */
+    allowedIps: string[]
+    /** Domains the key may send from. Empty when it is not limited. */
+    allowedDomains: string[]
+  }
+}
+
+/** A price in one currency. `amount` is a decimal string and `amountMinor` the same in the smallest unit. */
+export interface Money {
+  amount: string
+  amountMinor: number
+  currency: string
+}
+
+/** Monthly and yearly prices. A side is `null` when there is no price (contact sales). */
+export interface Prices {
+  month: Money | null
+  year: Money | null
+}
+
+/** What a plan includes. A limit is `null` when it is not capped. */
+export interface PlanLimits {
+  mailboxes: number | null
+  throwawayMailboxes: number | null
+  domains: number | null
+  storageMb: number | null
+  aliases: number | null
+  apiEmailsPerMonth: number | null
+  newsletterContacts: number | null
+  newsletterSendsPerMonth: number | null
+}
+
+/** A plan a customer can choose. */
+export interface Plan {
+  id: string
+  name: string
+  description: string | null
+  isDefault: boolean
+  contactSales: boolean
+  prices: Prices
+  annualMonthsFree: number | null
+  limits: PlanLimits
+}
+
+/** A paid Newsletters tier. */
+export interface NewsletterTier {
+  id: string
+  name: string
+  contacts: number
+  sendsPerMonth: number
+  prices: Prices
+  annualMonthsFree: number | null
+}
+
+/** The public plan catalogue. */
+export interface Plans {
+  plans: Plan[]
+  newsletterTiers: NewsletterTier[]
+  newsletterLargerVolumes: { contactSales: boolean; aboveContacts: number }
+}
+
+export type ContactStatus = 'subscribed' | 'unsubscribed' | 'bounced' | 'complained'
+
+/** A newsletter contact. */
+export interface Contact {
+  id: string
+  email: string
+  name: string | null
+  status: ContactStatus
+  tags: string[]
+  /** Values by field key. The keys are yours and are never renamed. */
+  fields: Record<string, string>
+  /** List ids. Only on a contact returned by `upsert`, `get`, a lookup by email and the tag calls. */
+  lists?: string[]
+  /** Where and when the contact agreed: `import`, `form`, `manual`, `api` or `store`. */
+  consent: { source: string; at: string }
+  createdAt: string
+  statusChangedAt: string
+}
+
+/** Create a contact, or update the one with this email. A new contact needs `consentStatement`. */
+export interface UpsertContactInput {
+  email: string
+  /** `null` clears the name. */
+  name?: string | null
+  /** Values by field key. A number is sent as its text and `null` clears the field. */
+  fields?: Readonly<Record<string, string | number | null>>
+  /** Added to the contact's tags. Up to 20. */
+  tags?: readonly string[]
+  /** List ids. Up to 20. */
+  lists?: readonly string[]
+  /** Where the person agreed to hear from you. Required when the contact is new. */
+  consentStatement?: string
+}
+
+export interface UpsertContactResult {
+  /** `true` when the contact is new. */
+  created: boolean
+  contact: Contact
+}
+
+export interface ListContactsOptions {
+  /** An exact lookup. It ignores every other option and the result has no `total`. */
+  email?: string
+  /** 1 to 200. The API defaults to 50. */
+  limit?: number
+  /** 0 to 10000. */
+  offset?: number
+  status?: ContactStatus
+  tag?: string
+}
+
+export interface ContactList {
+  contacts: Contact[]
+  /** Every match. `null` on a lookup by `email`. */
+  total: number | null
+}
+
+export interface RecentContactsOptions {
+  event: 'subscribed' | 'unsubscribed'
+  /** 1 to 100. The API defaults to 25. */
+  limit?: number
+}
+
+export interface ContactTagInput {
+  email: string
+  tag: string
+}
+
+/** A list of contacts. */
+export interface MailingList {
+  id: string
+  name: string
+  doubleOptIn: boolean
+  /** Subscribed members only. */
+  memberCount: number
+  createdAt: string
+}
+
+/** A contact field. */
+export interface ContactField {
+  key: string
+  label: string
+  /** `text`, `number` or `date`. */
+  type: string
+}
+
+export interface TagCount {
+  tag: string
+  count: number
+}
+
+export type HookEvent =
+  | 'subscribed'
+  | 'unsubscribed'
+  | 'tag_added'
+  | 'tag_removed'
+  | 'consent_changed'
+  | 'status_changed'
+  | 'sent'
+  | 'bounced'
+  | 'complained'
+  | 'clicked'
+  | 'opened'
+
+export interface CreateHookInput {
+  event: HookEvent
+  /** A public `https://` address. */
+  targetUrl: string
+}
+
+/** A Newsletters webhook endpoint just created. */
+export interface Hook {
+  id: string
+  event: string
+  targetUrl: string
+  createdAt: string
+  /** The `whsec_` signing secret. It is shown once. */
+  secret: string
+}
+
+/** A signed event Prawnwire posts to a webhook endpoint. */
+export interface WebhookEvent<Data = Record<string, unknown>> {
+  /** Stable across retries: use it to ignore a repeated delivery. */
+  id: string
+  type: string
+  createdAt: string
+  orgId: string
+  data: Data
+}
+
+/** The `data` of an `agent.message.received` event. */
+export interface AgentMessageReceivedData {
+  contactId: string | null
+  ref: string | null
+  approximate: boolean
+  detail: {
+    /** The mailbox address that got the message. */
+    mailbox: string
+    /** Read the message with `agentMailboxes.messages.get(mailbox, messageId)`. */
+    messageId: string
+    folder: string
+    from: string
+    subject: string
+  }
+}
+
+/** Options for `webhooks.verifySignature`. */
+export interface VerifySignatureOptions {
+  /** The most seconds the signed time may differ from `now`. Defaults to 300. */
+  toleranceSeconds?: number
+  /** The current Unix time in seconds. Defaults to the clock. */
+  now?: number
 }
 
 /** A recipient of an agent mailbox message: an address, or an address with a display name. */

@@ -43,6 +43,28 @@ import type {
   SuppressionDeletion,
   Domain,
   Member,
+  Contact,
+  ContactField,
+  ContactList,
+  ContactStatus,
+  CreateHookInput,
+  DateFilter,
+  Hook,
+  ListContactsOptions,
+  ListSuppressionsFilters,
+  MailingList,
+  Me,
+  Money,
+  NewsletterTier,
+  Plan,
+  Plans,
+  PlanLimits,
+  Prices,
+  RecentContactsOptions,
+  RecipientResult,
+  TagCount,
+  UpsertContactInput,
+  UpsertContactResult,
 } from './types'
 
 /** Base64 without Buffer, so it runs on every runtime that has `btoa`. */
@@ -84,11 +106,23 @@ export function messageToWire(m: EmailMessage) {
     Metadata: m.metadata,
     Attachments: m.attachments?.map(attachmentToWire),
     TrackOpens: m.trackOpens,
+    MessageStream: m.messageStream,
   }
 }
 
-export function filtersToQuery(f: ListEmailsFilters): Record<string, string> {
-  const pairs: [string, string | number | undefined][] = [
+const isoTime = (value: DateFilter): string => (value instanceof Date ? value.toISOString() : value)
+
+/** Query parameters from the options that were given. */
+function query(pairs: [string, string | number | undefined][]): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const [key, value] of pairs) if (value !== undefined) result[key] = String(value)
+  return result
+}
+
+const dateQuery = (value: DateFilter | undefined) => (value === undefined ? undefined : isoTime(value))
+
+export const filtersToQuery = (f: ListEmailsFilters): Record<string, string> =>
+  query([
     ['count', f.count],
     ['offset', f.offset],
     ['status', f.status],
@@ -96,10 +130,26 @@ export function filtersToQuery(f: ListEmailsFilters): Record<string, string> {
     ['fromemail', f.fromEmail],
     ['tag', f.tag],
     ['subject', f.subject],
-  ]
-  const query: Record<string, string> = {}
-  for (const [key, value] of pairs) if (value !== undefined) query[key] = String(value)
-  return query
+    ['fromdate', dateQuery(f.fromDate)],
+    ['todate', dateQuery(f.toDate)],
+    ['messagestream', f.messageStream],
+  ])
+
+export const suppressionFiltersToQuery = (f: ListSuppressionsFilters): Record<string, string> =>
+  query([
+    ['SuppressionReason', f.reason],
+    ['Origin', f.origin],
+    ['fromdate', dateQuery(f.fromDate)],
+    ['todate', dateQuery(f.toDate)],
+    ['EmailAddress', f.emailAddress],
+  ])
+
+interface WireRecipientResult {
+  To: string
+  ErrorCode: number
+  Message: string
+  MessageID?: string
+  SubmittedAt?: string
 }
 
 interface WireSend {
@@ -108,7 +158,17 @@ interface WireSend {
   MessageID: string
   ErrorCode: number
   Message: string
+  MessageStream?: string
+  RecipientResults?: WireRecipientResult[]
 }
+
+const recipientResultFromWire = (w: WireRecipientResult): RecipientResult => ({
+  to: w.To,
+  errorCode: w.ErrorCode,
+  message: w.Message,
+  ...(w.MessageID === undefined ? {} : { messageId: w.MessageID }),
+  ...(w.SubmittedAt === undefined ? {} : { submittedAt: w.SubmittedAt }),
+})
 
 export const sendFromWire = (w: WireSend): SendResult => ({
   to: w.To,
@@ -116,6 +176,8 @@ export const sendFromWire = (w: WireSend): SendResult => ({
   messageId: w.MessageID,
   errorCode: 0,
   message: w.Message,
+  ...(w.MessageStream === undefined ? {} : { messageStream: w.MessageStream }),
+  ...(w.RecipientResults === undefined ? {} : { recipientResults: w.RecipientResults.map(recipientResultFromWire) }),
 })
 
 export function batchFromWire(w: WireSend): BatchResult {
@@ -138,6 +200,7 @@ interface WireSummary {
   Bcc: WireAddress[]
   Recipients: string[]
   ReceivedAt: string
+  Attachments: string[]
   From: string
   Subject: string
   Status: string
@@ -150,7 +213,6 @@ interface WireSummary {
 interface WireDetails extends WireSummary {
   TextBody: string
   HtmlBody: string
-  Attachments: string[]
   MessageEvents: { Recipient: string; Type: string; ReceivedAt: string; Details: { Summary?: string } }[]
 }
 
@@ -168,6 +230,7 @@ export const summaryFromWire = (w: WireSummary): EmailSummary => ({
   bcc: w.Bcc.map(addressFromWire),
   recipients: w.Recipients,
   receivedAt: w.ReceivedAt,
+  attachments: w.Attachments,
   trackOpens: w.TrackOpens,
   trackLinks: w.TrackLinks,
   metadata: w.Metadata,
@@ -178,7 +241,6 @@ export const detailsFromWire = (w: WireDetails): EmailDetails => ({
   ...summaryFromWire(w),
   textBody: w.TextBody,
   htmlBody: w.HtmlBody,
-  attachments: w.Attachments,
   events: w.MessageEvents.map((e) => ({
     recipient: e.Recipient,
     type: e.Type,
@@ -224,14 +286,179 @@ export const memberFromWire = (w: {
   joined_at: string
 }): Member => ({ email: w.email, name: w.name, role: w.role, joinedAt: w.joined_at })
 
-const isoTime = (value: string | Date): string => (value instanceof Date ? value.toISOString() : value)
+export const suppressionRequestToWire = (addresses: string | readonly string[]) => ({
+  Suppressions: (typeof addresses === 'string' ? [addresses] : addresses).map((EmailAddress) => ({ EmailAddress })),
+})
 
-/** Query parameters from the options that were given. */
-function query(pairs: [string, string | number | undefined][]): Record<string, string> {
-  const result: Record<string, string> = {}
-  for (const [key, value] of pairs) if (value !== undefined) result[key] = String(value)
-  return result
+export const meFromWire = (w: Me & { key: { allowed_ips: string[]; allowed_domains: string[] } }): Me => ({
+  ...w,
+  key: { ...w.key, allowedIps: w.key.allowed_ips, allowedDomains: w.key.allowed_domains },
+})
+
+interface WireMoney {
+  amount: string
+  amount_minor: number
+  currency: string
 }
+
+interface WirePrices {
+  month: WireMoney | null
+  year: WireMoney | null
+}
+
+const moneyFromWire = (w: WireMoney | null): Money | null =>
+  w === null ? null : { amount: w.amount, amountMinor: w.amount_minor, currency: w.currency }
+
+const pricesFromWire = (w: WirePrices): Prices => ({ month: moneyFromWire(w.month), year: moneyFromWire(w.year) })
+
+interface WirePlan {
+  id: string
+  name: string
+  description: string | null
+  is_default: boolean
+  contact_sales: boolean
+  prices: WirePrices
+  annual_months_free: number | null
+  limits: {
+    mailboxes: number | null
+    throwaway_mailboxes: number | null
+    domains: number | null
+    storage_mb: number | null
+    aliases: number | null
+    api_emails_per_month: number | null
+    newsletter_contacts: number | null
+    newsletter_sends_per_month: number | null
+  }
+}
+
+const planLimitsFromWire = (w: WirePlan['limits']): PlanLimits => ({
+  mailboxes: w.mailboxes,
+  throwawayMailboxes: w.throwaway_mailboxes,
+  domains: w.domains,
+  storageMb: w.storage_mb,
+  aliases: w.aliases,
+  apiEmailsPerMonth: w.api_emails_per_month,
+  newsletterContacts: w.newsletter_contacts,
+  newsletterSendsPerMonth: w.newsletter_sends_per_month,
+})
+
+const planFromWire = (w: WirePlan): Plan => ({
+  id: w.id,
+  name: w.name,
+  description: w.description,
+  isDefault: w.is_default,
+  contactSales: w.contact_sales,
+  prices: pricesFromWire(w.prices),
+  annualMonthsFree: w.annual_months_free,
+  limits: planLimitsFromWire(w.limits),
+})
+
+const tierFromWire = (w: {
+  id: string
+  name: string
+  contacts: number
+  sends_per_month: number
+  prices: WirePrices
+  annual_months_free: number | null
+}): NewsletterTier => ({
+  id: w.id,
+  name: w.name,
+  contacts: w.contacts,
+  sendsPerMonth: w.sends_per_month,
+  prices: pricesFromWire(w.prices),
+  annualMonthsFree: w.annual_months_free,
+})
+
+export const plansFromWire = (w: {
+  data: WirePlan[]
+  newsletter_tiers: Parameters<typeof tierFromWire>[0][]
+  newsletter_larger_volumes: { contact_sales: boolean; above_contacts: number }
+}): Plans => ({
+  plans: w.data.map(planFromWire),
+  newsletterTiers: w.newsletter_tiers.map(tierFromWire),
+  newsletterLargerVolumes: {
+    contactSales: w.newsletter_larger_volumes.contact_sales,
+    aboveContacts: w.newsletter_larger_volumes.above_contacts,
+  },
+})
+
+interface WireContact {
+  id: string
+  email: string
+  name: string | null
+  status: ContactStatus
+  tags: string[]
+  fields: Record<string, string>
+  lists?: string[]
+  consent: { source: string; at: string }
+  created_at: string
+  status_changed_at: string
+}
+
+export const contactFromWire = (w: WireContact): Contact => ({
+  id: w.id,
+  email: w.email,
+  name: w.name,
+  status: w.status,
+  tags: w.tags,
+  fields: w.fields,
+  ...(w.lists === undefined ? {} : { lists: w.lists }),
+  consent: { source: w.consent.source, at: w.consent.at },
+  createdAt: w.created_at,
+  statusChangedAt: w.status_changed_at,
+})
+
+export const upsertContactToWire = (i: UpsertContactInput) => ({
+  email: i.email,
+  name: i.name,
+  fields: i.fields,
+  tags: i.tags,
+  lists: i.lists,
+  consent_statement: i.consentStatement,
+})
+
+export const upsertContactFromWire = (w: { created: boolean; data: WireContact }): UpsertContactResult => ({
+  created: w.created,
+  contact: contactFromWire(w.data),
+})
+
+export const contactListOptionsToQuery = (o: ListContactsOptions) =>
+  query([['email', o.email], ['limit', o.limit], ['offset', o.offset], ['status', o.status], ['tag', o.tag]])
+
+export const recentContactsToQuery = (o: RecentContactsOptions) => query([['event', o.event], ['limit', o.limit]])
+
+export const contactListFromWire = (w: { data: WireContact[]; total?: number }): ContactList => ({
+  contacts: w.data.map(contactFromWire),
+  total: w.total ?? null,
+})
+
+export const mailingListFromWire = (w: {
+  id: string
+  name: string
+  double_opt_in: boolean
+  member_count: number
+  created_at: string
+}): MailingList => ({
+  id: w.id,
+  name: w.name,
+  doubleOptIn: w.double_opt_in,
+  memberCount: w.member_count,
+  createdAt: w.created_at,
+})
+
+export const contactFieldFromWire = (w: ContactField): ContactField => ({ key: w.key, label: w.label, type: w.type })
+
+export const tagCountFromWire = (w: TagCount): TagCount => ({ tag: w.tag, count: w.count })
+
+export const hookToWire = (i: CreateHookInput) => ({ event: i.event, target_url: i.targetUrl })
+
+export const hookFromWire = (w: { id: string; event: string; target_url: string; created_at: string; secret: string }): Hook => ({
+  id: w.id,
+  event: w.event,
+  targetUrl: w.target_url,
+  createdAt: w.created_at,
+  secret: w.secret,
+})
 
 export const mailboxKeyOptionsToWire = (k: MailboxKeyOptions) => ({ access: k.access, days: k.days, name: k.name })
 
@@ -251,7 +478,7 @@ export const listOptionsToQuery = (o: { limit?: number | undefined; cursor?: str
 
 export const messageOptionsToQuery = (o: ListAgentMessagesOptions) =>
   query([
-    ['since', o.since === undefined ? undefined : isoTime(o.since)],
+    ['since', dateQuery(o.since)],
     ['to', o.to],
     ['from', o.from],
     ['subject', o.subject],

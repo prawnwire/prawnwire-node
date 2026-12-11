@@ -6,6 +6,28 @@ All notable changes to this package are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+Every change is additive. The shared conformance suite (168 cases and 19 webhook vectors) now runs in the tests.
+
+### Added
+
+- `plans.list()`: the public plans and Newsletters tiers.
+- `contacts.upsert`, `contacts.list`, `contacts.recent`, `contacts.get`, `contacts.addTag` and `contacts.removeTag`
+  for Newsletter contacts, and `lists.list()`, `fields.list()` and `tags.list()`.
+- `hooks.create` and `hooks.delete` for Newsletters webhook endpoints.
+- `suppressions.create(addresses)`, and filters for `suppressions.list`: `reason`, `origin`, `fromDate`, `toDate`,
+  `emailAddress`.
+- `emails.list` filters `fromDate`, `toDate` (a string or a `Date`) and `messageStream`, and the `processed` status alias.
+- Broadcast sending: `messageStream: 'broadcast'` on `emails.send` and `emails.sendBatch`. The answer carries
+  `messageStream` and `recipientResults`.
+- `webhooks.verifySignature` (also `verifyWebhookSignature`, and `prawnwire.webhooks`): checks `Prawnwire-Signature`
+  on the raw body, without a network call and without `node:crypto`. New types `WebhookEvent`,
+  `AgentMessageReceivedData` and `VerifySignatureOptions`.
+- `me()` returns `key.allowedIps` and `key.allowedDomains`.
+- `attachments` (the file names) on the message summaries `emails.list` returns. `emails.get` had it already.
+- `VERSION` export, and a `User-Agent: prawnwire-node/<version>` header on every request.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
