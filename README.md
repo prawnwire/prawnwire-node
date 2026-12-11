@@ -72,7 +72,71 @@ for (const [index, result] of results.entries()) {
 | `members.list()` | The organization's members | `members:read` |
 | `me()` | The organization and key you are authenticated as | none |
 
-Outputs are camelCase: `messageId`, `submittedAt`, `to`, `message`, `totalCount`, `receivedAt`.
+Outputs are camelCase: `messageId`, `submittedAt`, `to`, `message`, `totalCount`, `receivedAt`. The agent mailbox calls below use `{ error: { code, message } }` errors and snake_case on the wire, and are camelCase here too.
+
+## Agent mailboxes
+
+Give an AI agent or a test runner a mailbox of its own on your verified domain. Create a key with the
+`agent_mailboxes` scope in the Prawnwire console (it creates mailboxes and uses the ones it created;
+`agent_mailboxes:all` uses every one in the organization). See the
+[agent mailbox docs](https://docs.prawnwire.com/agents/overview/) for kept and throwaway mailboxes, limits and rules.
+
+```ts
+// A throwaway mailbox for a sign-up test: it only receives, and deletes itself after an hour.
+const startedAt = new Date()
+const mailbox = await prawnwire.agentMailboxes.create({
+  localPart: 'walk-3',
+  domain: 'example.com',
+  name: 'Sign-up walk 3',
+  kind: 'throwaway',
+  expiresIn: 3600,
+})
+
+// ...trigger the email to mailbox.address, then read what arrived:
+const { messages } = await prawnwire.agentMailboxes.messages.list(mailbox.address, { since: startedAt })
+const mail = await prawnwire.agentMailboxes.messages.get(mailbox.address, messages[0].id)
+console.log(mail.links) // [{ url, text }]
+
+// A kept mailbox can send and answer in a thread:
+await prawnwire.agentMailboxes.messages.send('support-agent@example.com', {
+  to: 'ada@example.com',
+  text: 'Thanks, we are looking into it.',
+  replyToMessageId: mail.id, // the API's reply_to; it is not a Reply-To header
+})
+```
+
+| Call | Does | Endpoint |
+|---|---|---|
+| `agentMailboxes.create(input)` | Create a kept or throwaway mailbox, with a mailbox key if asked | `POST /agent-mailboxes` |
+| `agentMailboxes.list({ limit, cursor })` | The mailboxes the key may use: `{ mailboxes, nextCursor }` | `GET /agent-mailboxes` |
+| `agentMailboxes.get(address)` | One mailbox | `GET /agent-mailboxes/{address}` |
+| `agentMailboxes.update(address, { name, expiresIn })` | Rename, or move a throwaway mailbox's expiry | `PATCH /agent-mailboxes/{address}` |
+| `agentMailboxes.delete(address)` | Queue the deletion; its keys stop at once | `DELETE /agent-mailboxes/{address}` |
+| `agentMailboxes.createKey(address, { access, days, name })` | A `pwmk_` key for hosted MCP and the `prawnwire` command | `POST /agent-mailboxes/{address}/keys` |
+| `agentMailboxes.getPolicy(address)` | Caps, pause switch, allow and block lists | `GET /agent-mailboxes/{address}/policy` |
+| `agentMailboxes.updatePolicy(address, changes)` | Change the caps, loop guard setting or pause switch | `PATCH /agent-mailboxes/{address}/policy` |
+| `agentMailboxes.replaceRules(address, rules)` | Replace the allow and block lists you pass | `PUT /agent-mailboxes/{address}/rules` |
+| `agentMailboxes.messages.list(address, { since, to, from, subject, limit, cursor })` | Inbox and Junk, newest arrival first: `{ messages, nextCursor }` | `GET /agent-mailboxes/{address}/messages` |
+| `agentMailboxes.messages.get(address, id)` | One message with `text`, `html`, `links` and `attachments` | `GET /agent-mailboxes/{address}/messages/{id}` |
+| `agentMailboxes.messages.send(address, message)` | Send, or reply with `replyToMessageId` | `POST /agent-mailboxes/{address}/messages` |
+| `agentMailboxes.messages.downloadAttachment(address, id, attachmentId)` | `{ content, contentType, filename }` | `GET /agent-mailboxes/{address}/messages/{id}/attachments/{attachmentId}` |
+| `agentMailboxes.messages.move(address, id, folder)` | Move to `inbox`, `archive`, `trash` or `junk`; the answer has the new id | `POST /agent-mailboxes/{address}/messages/{id}/move` |
+| `agentMailboxes.messages.setLabels(address, id, { add, remove })` | Add and remove labels | `POST /agent-mailboxes/{address}/messages/{id}/labels` |
+| `agentMailboxes.threads.list(address, { limit, cursor })` | Conversations, newest activity first | `GET /agent-mailboxes/{address}/threads` |
+| `agentMailboxes.threads.get(address, threadId)` | One conversation with its messages | `GET /agent-mailboxes/{address}/threads/{threadId}` |
+| `agentWebhooks.create({ url, events, description })` | Add an endpoint; the `secret` is in this answer only | `POST /agent-webhooks` |
+| `agentWebhooks.list()` | Endpoints this key may see | `GET /agent-webhooks` |
+| `agentWebhooks.get(id)` | One endpoint | `GET /agent-webhooks/{id}` |
+| `agentWebhooks.delete(id)` | Delete an endpoint with its log | `DELETE /agent-webhooks/{id}` |
+| `agentWebhooks.deliveries(id, { limit, offset })` | The delivery log: `{ deliveries, total }` | `GET /agent-webhooks/{id}/deliveries` |
+| `agentWebhooks.test(id)` | Queue a `webhook.test` delivery | `POST /agent-webhooks/{id}/test` |
+| `agentWebhooks.resend(id, deliveryId)` | Deliver an event again | `POST /agent-webhooks/{id}/deliveries/{deliveryId}/resend` |
+
+Refusals are `PrawnwireError`s whose `code` is the API's string code: `daily_cap`, `thread_cap`,
+`allowance`, `paused`, `receive_only`, `loop_guard`, `recipient_blocked`, `recipient_not_allowed`,
+`quota_throwaways`, `mailbox_not_ready`, `not_found` and the rest listed in the docs. This package does not
+verify webhook signatures; the docs show how to check `Prawnwire-Signature`
+([Webhooks](https://docs.prawnwire.com/agents/webhooks/#verify-the-signature)).
 
 ## Errors
 

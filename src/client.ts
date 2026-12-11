@@ -1,30 +1,88 @@
 import { PrawnwireError } from './errors'
 import {
+  agentLabelledFromWire,
+  agentMailboxFromWire,
+  agentMailboxListFromWire,
+  agentMessageFromWire,
+  agentMessageListFromWire,
+  agentMovedFromWire,
+  agentPolicyFromWire,
+  agentPolicyToWire,
+  agentRulesToWire,
+  agentSendResultFromWire,
+  agentThreadFromWire,
+  agentThreadListFromWire,
+  agentWebhookFromWire,
   batchFromWire,
+  createAgentMailboxToWire,
+  createdAgentMailboxFromWire,
+  createdAgentWebhookFromWire,
   deletionFromWire,
+  deliveryOptionsToQuery,
   detailsFromWire,
   domainFromWire,
+  filenameFromDisposition,
   filtersToQuery,
+  labelChangesToWire,
   listFromWire,
+  listOptionsToQuery,
+  mailboxKeyFromWire,
+  mailboxKeyOptionsToWire,
   memberFromWire,
+  messageOptionsToQuery,
   messageToWire,
+  sendAgentMessageToWire,
   sendFromWire,
   suppressionFromWire,
+  updateAgentMailboxToWire,
+  webhookDeliveryFromWire,
+  webhookDeliveryListFromWire,
 } from './map'
 import type {
+  AgentAttachmentDownload,
+  AgentLabelChanges,
+  AgentLabelled,
+  AgentMailbox,
+  AgentMailboxList,
+  AgentMessage,
+  AgentMessageList,
+  AgentMoved,
+  AgentMoveFolder,
+  AgentPolicy,
+  AgentRulesInput,
+  AgentSendResult,
+  AgentThreadDetails,
+  AgentThreadList,
+  AgentWebhookEndpoint,
   BatchResult,
+  CreateAgentMailboxInput,
+  CreateAgentWebhookInput,
+  CreatedAgentMailbox,
+  CreatedAgentWebhookEndpoint,
   Domain,
   EmailDetails,
   EmailList,
   EmailMessage,
   FetchLike,
+  FetchResponseLike,
+  ListAgentMailboxesOptions,
+  ListAgentMessagesOptions,
+  ListAgentThreadsOptions,
   ListEmailsFilters,
+  ListWebhookDeliveriesOptions,
+  MailboxKey,
+  MailboxKeyOptions,
   Me,
   Member,
   PrawnwireOptions,
+  SendAgentMessageInput,
   SendResult,
   Suppression,
   SuppressionDeletion,
+  UpdateAgentMailboxInput,
+  UpdateAgentPolicyInput,
+  WebhookDelivery,
+  WebhookDeliveryList,
 } from './types'
 
 const DEFAULT_BASE_URL = 'https://api.prawnwire.com/v1'
@@ -77,6 +135,9 @@ function responseError(status: number, text: string, retryAfterHeader: string | 
   })
 }
 
+type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
+type RequestOptions = { query?: Record<string, string>; body?: unknown; accept?: string }
+
 class Transport {
   readonly #apiKey: string
   readonly #baseUrl: string
@@ -91,9 +152,15 @@ class Transport {
     this.#fetch = fetchImpl ?? ((url, init) => globalThis.fetch(url, init))
   }
 
-  async request<T>(method: 'GET' | 'POST', path: string, options: { query?: Record<string, string>; body?: unknown } = {}): Promise<T> {
+  /** One round trip. A timeout or a network failure becomes a PrawnwireError; `read` takes what it needs from the response. */
+  async #exchange<R>(
+    method: Method,
+    path: string,
+    options: RequestOptions,
+    read: (response: FetchResponseLike) => Promise<R>,
+  ): Promise<{ status: number; retryAfter: string | null; value: R }> {
     const query = options.query && Object.keys(options.query).length ? `?${new URLSearchParams(options.query).toString()}` : ''
-    const headers: Record<string, string> = { Authorization: `Bearer ${this.#apiKey}`, Accept: 'application/json' }
+    const headers: Record<string, string> = { Authorization: `Bearer ${this.#apiKey}`, Accept: options.accept ?? 'application/json' }
     const init: Parameters<FetchLike>[1] = { method, headers }
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json'
@@ -111,14 +178,10 @@ class Transport {
           }, this.#timeoutMs)
         : undefined
 
-    let status: number
-    let text: string
-    let retryAfter: string | null
     try {
       const response = await this.#fetch(`${this.#baseUrl}${path}${query}`, init)
-      status = response.status
-      retryAfter = response.headers.get('retry-after')
-      text = await response.text()
+      const retryAfter = response.headers.get('retry-after')
+      return { status: response.status, retryAfter, value: await read(response) }
     } catch (cause) {
       if (timedOut) {
         throw new PrawnwireError({ status: 0, code: 'timeout', message: `The request timed out after ${this.#timeoutMs} ms.`, cause })
@@ -128,13 +191,39 @@ class Transport {
     } finally {
       if (timer !== undefined) clearTimeout(timer)
     }
+  }
 
+  async request<T>(method: Method, path: string, options: RequestOptions = {}): Promise<T> {
+    const { status, retryAfter, value: text } = await this.#exchange(method, path, options, (response) => response.text())
     if (status < 200 || status >= 300) throw responseError(status, text, retryAfter)
     const parsed = tryParse(text)
     if (!parsed) {
       throw new PrawnwireError({ status, code: 'invalid_response', message: 'The API answered with a body that is not valid JSON.' })
     }
     return parsed.value as T
+  }
+
+  /** A binary answer, such as an attachment. A refusal is still the API's JSON error. */
+  async download(path: string): Promise<AgentAttachmentDownload> {
+    type Read =
+      | { kind: 'refused'; text: string }
+      | { kind: 'unreadable' }
+      | { kind: 'bytes'; content: Uint8Array; contentType: string | null; disposition: string | null }
+    const { status, retryAfter, value } = await this.#exchange<Read>('GET', path, { accept: '*/*' }, async (response) => {
+      if (response.status < 200 || response.status >= 300) return { kind: 'refused', text: await response.text() }
+      if (!response.arrayBuffer) return { kind: 'unreadable' }
+      return {
+        kind: 'bytes',
+        content: new Uint8Array(await response.arrayBuffer()),
+        contentType: response.headers.get('content-type'),
+        disposition: response.headers.get('content-disposition'),
+      }
+    })
+    if (value.kind === 'refused') throw responseError(status, value.text, retryAfter)
+    if (value.kind === 'unreadable') {
+      throw new PrawnwireError({ status, code: 'invalid_response', message: 'The fetch implementation cannot read a binary body.' })
+    }
+    return { content: value.content, contentType: value.contentType, filename: filenameFromDisposition(value.disposition) }
   }
 }
 
@@ -265,6 +354,204 @@ export class MembersResource {
   }
 }
 
+const mailboxPath = (address: string) => `/agent-mailboxes/${encodeURIComponent(address)}`
+
+/** Messages in an agent mailbox: read them, and send from it. */
+export class AgentMessagesResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  /**
+   * What arrived in the Inbox and Junk folders, newest arrival first. Needs the `agent_mailboxes` scope.
+   *
+   * @example
+   * const { messages } = await prawnwire.agentMailboxes.messages.list('walk-3@example.com', { since: startedAt })
+   */
+  async list(address: string, options: ListAgentMessagesOptions = {}): Promise<AgentMessageList> {
+    return agentMessageListFromWire(await this.#t.request('GET', `${mailboxPath(address)}/messages`, { query: messageOptionsToQuery(options) }))
+  }
+
+  /** One message with its text, HTML, links and attachments. */
+  async get(address: string, id: string): Promise<AgentMessage> {
+    return agentMessageFromWire(await this.#t.request('GET', `${mailboxPath(address)}/messages/${encodeURIComponent(id)}`))
+  }
+
+  /**
+   * Send from a kept mailbox, or answer a message with `replyToMessageId`. Resolves when the mailbox has accepted the
+   * message for delivery, which is not the same as delivered.
+   *
+   * @throws {PrawnwireError} With code `daily_cap`, `thread_cap`, `allowance`, `paused`, `receive_only`,
+   * `recipient_blocked`, `recipient_not_allowed` or `loop_guard` when a rule or a limit refuses the send.
+   */
+  async send(address: string, message: SendAgentMessageInput): Promise<AgentSendResult> {
+    return agentSendResultFromWire(await this.#t.request('POST', `${mailboxPath(address)}/messages`, { body: sendAgentMessageToWire(message) }))
+  }
+
+  /** An attachment's bytes, with the type and file name the mailbox kept. Sizes over 25 MB are refused. */
+  async downloadAttachment(address: string, id: string, attachmentId: string): Promise<AgentAttachmentDownload> {
+    return this.#t.download(`${mailboxPath(address)}/messages/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachmentId)}`)
+  }
+
+  /** Move a message to another folder. The answer carries its new id. */
+  async move(address: string, id: string, folder: AgentMoveFolder): Promise<AgentMoved> {
+    return agentMovedFromWire(await this.#t.request('POST', `${mailboxPath(address)}/messages/${encodeURIComponent(id)}/move`, { body: { folder } }))
+  }
+
+  /** Add and remove labels in one call. Resolves with all of the message's labels. */
+  async setLabels(address: string, id: string, changes: AgentLabelChanges): Promise<AgentLabelled> {
+    return agentLabelledFromWire(
+      await this.#t.request('POST', `${mailboxPath(address)}/messages/${encodeURIComponent(id)}/labels`, { body: labelChangesToWire(changes) }),
+    )
+  }
+}
+
+/** Conversations in an agent mailbox, sent mail included. */
+export class AgentThreadsResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  /** Threads, newest activity first. */
+  async list(address: string, options: ListAgentThreadsOptions = {}): Promise<AgentThreadList> {
+    return agentThreadListFromWire(await this.#t.request('GET', `${mailboxPath(address)}/threads`, { query: listOptionsToQuery(options) }))
+  }
+
+  /** One thread with its messages, oldest first. */
+  async get(address: string, threadId: string): Promise<AgentThreadDetails> {
+    return agentThreadFromWire(await this.#t.request('GET', `${mailboxPath(address)}/threads/${encodeURIComponent(threadId)}`))
+  }
+}
+
+/**
+ * Mailboxes your software creates for AI agents and test runners. Every call needs a key with the
+ * `agent_mailboxes` scope, or `agent_mailboxes:all` to use mailboxes other keys created.
+ */
+export class AgentMailboxesResource {
+  readonly messages: AgentMessagesResource
+  readonly threads: AgentThreadsResource
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+    this.messages = new AgentMessagesResource(transport)
+    this.threads = new AgentThreadsResource(transport)
+  }
+
+  /**
+   * Create a kept or throwaway mailbox. Resolves with `status: 'ready'` once the mail server has it, or
+   * `'creating'` when that takes more than about 20 seconds: use `get` until it is ready.
+   *
+   * @example
+   * const mailbox = await prawnwire.agentMailboxes.create({
+   *   localPart: 'walk-3',
+   *   domain: 'example.com',
+   *   name: 'Sign-up walk 3',
+   *   kind: 'throwaway',
+   *   expiresIn: 3600,
+   * })
+   */
+  async create(input: CreateAgentMailboxInput): Promise<CreatedAgentMailbox> {
+    return createdAgentMailboxFromWire(await this.#t.request('POST', '/agent-mailboxes', { body: createAgentMailboxToWire(input) }))
+  }
+
+  /** The mailboxes the key may use, newest first. */
+  async list(options: ListAgentMailboxesOptions = {}): Promise<AgentMailboxList> {
+    return agentMailboxListFromWire(await this.#t.request('GET', '/agent-mailboxes', { query: listOptionsToQuery(options) }))
+  }
+
+  async get(address: string): Promise<AgentMailbox> {
+    return agentMailboxFromWire(await this.#t.request('GET', mailboxPath(address)))
+  }
+
+  /** Rename a mailbox, or give a throwaway mailbox a new expiry counted from now. */
+  async update(address: string, changes: UpdateAgentMailboxInput): Promise<AgentMailbox> {
+    return agentMailboxFromWire(await this.#t.request('PATCH', mailboxPath(address), { body: updateAgentMailboxToWire(changes) }))
+  }
+
+  /** Queue the deletion of a mailbox and its mail. Its mailbox keys stop working at once. Resolves with the mailbox, `status: 'deleting'`. */
+  async delete(address: string): Promise<AgentMailbox> {
+    return agentMailboxFromWire(await this.#t.request('DELETE', mailboxPath(address)))
+  }
+
+  /** Make a `pwmk_` key that opens only this mailbox in hosted MCP and the `prawnwire` command. The key is shown once. */
+  async createKey(address: string, options: MailboxKeyOptions = {}): Promise<MailboxKey> {
+    return mailboxKeyFromWire(await this.#t.request('POST', `${mailboxPath(address)}/keys`, { body: mailboxKeyOptionsToWire(options) }))
+  }
+
+  /** The mailbox's caps, pause switch and allow and block lists. */
+  async getPolicy(address: string): Promise<AgentPolicy> {
+    return agentPolicyFromWire(await this.#t.request('GET', `${mailboxPath(address)}/policy`))
+  }
+
+  /** Change the caps, the loop guard setting or the pause switch. What you leave out stays as it is. */
+  async updatePolicy(address: string, changes: UpdateAgentPolicyInput): Promise<AgentPolicy> {
+    return agentPolicyFromWire(await this.#t.request('PATCH', `${mailboxPath(address)}/policy`, { body: agentPolicyToWire(changes) }))
+  }
+
+  /** Replace the allow and block lists you pass. A list you leave out is kept; an empty list clears it. */
+  async replaceRules(address: string, rules: AgentRulesInput): Promise<AgentPolicy> {
+    return agentPolicyFromWire(await this.#t.request('PUT', `${mailboxPath(address)}/rules`, { body: agentRulesToWire(rules) }))
+  }
+}
+
+/** Webhook endpoints that hear about agent mailbox events. Needs the `agent_mailboxes` scope. */
+export class AgentWebhooksResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  /** Add an endpoint. The `secret` that signs its deliveries is in this answer only. */
+  async create(input: CreateAgentWebhookInput): Promise<CreatedAgentWebhookEndpoint> {
+    return createdAgentWebhookFromWire(
+      await this.#t.request('POST', '/agent-webhooks', { body: { url: input.url, events: input.events, description: input.description } }),
+    )
+  }
+
+  async list(): Promise<AgentWebhookEndpoint[]> {
+    const wire = await this.#t.request<{ data: Parameters<typeof agentWebhookFromWire>[0][] }>('GET', '/agent-webhooks')
+    return wire.data.map(agentWebhookFromWire)
+  }
+
+  async get(id: string): Promise<AgentWebhookEndpoint> {
+    return agentWebhookFromWire(await this.#t.request('GET', `/agent-webhooks/${encodeURIComponent(id)}`))
+  }
+
+  /** Delete an endpoint with its delivery log. */
+  async delete(id: string): Promise<void> {
+    await this.#t.request('DELETE', `/agent-webhooks/${encodeURIComponent(id)}`)
+  }
+
+  /** An endpoint's deliveries, newest first. */
+  async deliveries(id: string, options: ListWebhookDeliveriesOptions = {}): Promise<WebhookDeliveryList> {
+    return webhookDeliveryListFromWire(
+      await this.#t.request('GET', `/agent-webhooks/${encodeURIComponent(id)}/deliveries`, { query: deliveryOptionsToQuery(options) }),
+    )
+  }
+
+  /** Queue a `webhook.test` delivery. */
+  async test(id: string): Promise<WebhookDelivery> {
+    return webhookDeliveryFromWire(await this.#t.request('POST', `/agent-webhooks/${encodeURIComponent(id)}/test`))
+  }
+
+  /** Queue a delivery of the same event again. */
+  async resend(id: string, deliveryId: string): Promise<WebhookDelivery> {
+    return webhookDeliveryFromWire(
+      await this.#t.request('POST', `/agent-webhooks/${encodeURIComponent(id)}/deliveries/${encodeURIComponent(deliveryId)}/resend`),
+    )
+  }
+}
+
 /**
  * Client for the Prawnwire send API.
  *
@@ -277,6 +564,8 @@ export class Prawnwire {
   readonly suppressions: SuppressionsResource
   readonly domains: DomainsResource
   readonly members: MembersResource
+  readonly agentMailboxes: AgentMailboxesResource
+  readonly agentWebhooks: AgentWebhooksResource
   readonly #t: Transport
 
   /**
@@ -298,6 +587,8 @@ export class Prawnwire {
     this.suppressions = new SuppressionsResource(this.#t)
     this.domains = new DomainsResource(this.#t)
     this.members = new MembersResource(this.#t)
+    this.agentMailboxes = new AgentMailboxesResource(this.#t)
+    this.agentWebhooks = new AgentWebhooksResource(this.#t)
   }
 
   /** The organization and key this client is authenticated as, including the key's scopes and whether it is a test key. */
