@@ -4,6 +4,20 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- `agentMailboxes`: create, list, get, update and delete agent mailboxes, make mailbox keys, and read and
+  change a mailbox's policy and rules (`/agent-mailboxes`).
+- `agentMailboxes.messages`: list, get, send and reply, download attachments, move and label messages.
+- `agentMailboxes.threads`: list and get conversations.
+- `agentWebhooks`: create, list, get and delete endpoints, read the delivery log, send a test event and
+  resend a delivery (`/agent-webhooks`).
+- `FetchResponseLike.arrayBuffer`, optional, which a custom `fetch` needs only to download attachments.
+
 ## [0.1.0] - 2026-10-11
 
 ### Added
