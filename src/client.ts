@@ -14,6 +14,21 @@ import {
   agentThreadListFromWire,
   agentWebhookFromWire,
   batchFromWire,
+  contactFieldFromWire,
+  contactFromWire,
+  contactListFromWire,
+  contactListOptionsToQuery,
+  hookFromWire,
+  hookToWire,
+  mailingListFromWire,
+  meFromWire,
+  plansFromWire,
+  recentContactsToQuery,
+  suppressionFiltersToQuery,
+  suppressionRequestToWire,
+  tagCountFromWire,
+  upsertContactFromWire,
+  upsertContactToWire,
   createAgentMailboxToWire,
   createdAgentMailboxFromWire,
   createdAgentWebhookFromWire,
@@ -38,6 +53,8 @@ import {
   webhookDeliveryFromWire,
   webhookDeliveryListFromWire,
 } from './map'
+import { VERSION } from './version'
+import { webhooks } from './webhooks'
 import type {
   AgentAttachmentDownload,
   AgentLabelChanges,
@@ -55,8 +72,13 @@ import type {
   AgentThreadList,
   AgentWebhookEndpoint,
   BatchResult,
+  Contact,
+  ContactField,
+  ContactList,
+  ContactTagInput,
   CreateAgentMailboxInput,
   CreateAgentWebhookInput,
+  CreateHookInput,
   CreatedAgentMailbox,
   CreatedAgentWebhookEndpoint,
   Domain,
@@ -65,22 +87,31 @@ import type {
   EmailMessage,
   FetchLike,
   FetchResponseLike,
+  Hook,
   ListAgentMailboxesOptions,
   ListAgentMessagesOptions,
   ListAgentThreadsOptions,
+  ListContactsOptions,
   ListEmailsFilters,
+  ListSuppressionsFilters,
   ListWebhookDeliveriesOptions,
   MailboxKey,
   MailboxKeyOptions,
+  MailingList,
   Me,
   Member,
+  Plans,
   PrawnwireOptions,
+  RecentContactsOptions,
   SendAgentMessageInput,
   SendResult,
   Suppression,
   SuppressionDeletion,
+  TagCount,
   UpdateAgentMailboxInput,
   UpdateAgentPolicyInput,
+  UpsertContactInput,
+  UpsertContactResult,
   WebhookDelivery,
   WebhookDeliveryList,
 } from './types'
@@ -160,7 +191,11 @@ class Transport {
     read: (response: FetchResponseLike) => Promise<R>,
   ): Promise<{ status: number; retryAfter: string | null; value: R }> {
     const query = options.query && Object.keys(options.query).length ? `?${new URLSearchParams(options.query).toString()}` : ''
-    const headers: Record<string, string> = { Authorization: `Bearer ${this.#apiKey}`, Accept: options.accept ?? 'application/json' }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.#apiKey}`,
+      Accept: options.accept ?? 'application/json',
+      'User-Agent': `prawnwire-node/${VERSION}`,
+    }
     const init: Parameters<FetchLike>[1] = { method, headers }
     if (options.body !== undefined) {
       headers['Content-Type'] = 'application/json'
@@ -298,13 +333,27 @@ export class SuppressionsResource {
     this.#t = transport
   }
 
-  /** Every suppressed address of the `outbound` stream. Needs the `email:read` scope. */
-  async list(): Promise<Suppression[]> {
+  /** The suppressed addresses of the `outbound` stream, narrowed by the filters given. Needs the `email:read` scope. */
+  async list(filters: ListSuppressionsFilters = {}): Promise<Suppression[]> {
     const wire = await this.#t.request<{ Suppressions: Parameters<typeof suppressionFromWire>[0][] }>(
       'GET',
       '/message-streams/outbound/suppressions/dump',
+      { query: suppressionFiltersToQuery(filters) },
     )
     return wire.Suppressions.map(suppressionFromWire)
+  }
+
+  /**
+   * Suppress addresses by hand, at most 50 at a time. Needs the `email:send` scope. Resolves with one result per
+   * address; an address that is not valid comes back with status `"Failed"` and the others are still processed.
+   */
+  async create(addresses: string | readonly string[]): Promise<SuppressionDeletion[]> {
+    const wire = await this.#t.request<{ Suppressions: Parameters<typeof deletionFromWire>[0][] }>(
+      'POST',
+      '/message-streams/outbound/suppressions',
+      { body: suppressionRequestToWire(addresses) },
+    )
+    return wire.Suppressions.map(deletionFromWire)
   }
 
   /**
@@ -312,11 +361,10 @@ export class SuppressionsResource {
    * one result per address; an address that is not valid comes back with status `"Failed"`.
    */
   async delete(addresses: string | readonly string[]): Promise<SuppressionDeletion[]> {
-    const list = typeof addresses === 'string' ? [addresses] : addresses
     const wire = await this.#t.request<{ Suppressions: Parameters<typeof deletionFromWire>[0][] }>(
       'POST',
       '/message-streams/outbound/suppressions/delete',
-      { body: { Suppressions: list.map((EmailAddress) => ({ EmailAddress })) } },
+      { body: suppressionRequestToWire(addresses) },
     )
     return wire.Suppressions.map(deletionFromWire)
   }
@@ -351,6 +399,148 @@ export class MembersResource {
   async list(): Promise<Member[]> {
     const wire = await this.#t.request<{ data: Parameters<typeof memberFromWire>[0][] }>('GET', '/members')
     return wire.data.map(memberFromWire)
+  }
+}
+
+/** The public plan catalogue. */
+export class PlansResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  /** The plans a customer can choose and the paid Newsletters tiers. The API needs no key for it and never rate limits it. */
+  async list(): Promise<Plans> {
+    return plansFromWire(await this.#t.request('GET', '/plans'))
+  }
+}
+
+const contactPath = (id: string) => `/contacts/${encodeURIComponent(id)}`
+
+/** Newsletter contacts. Needs `contacts:read` or `contacts:write`, and Newsletters turned on for the organization. */
+export class ContactsResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  /**
+   * Create a contact, or update the one with this email. Needs `contacts:write`. A new contact needs
+   * `consentStatement`. Someone who unsubscribed, bounced or complained is never resubscribed.
+   *
+   * @throws {PrawnwireError} With code `300` for a missing consent statement or a field that does not fit, `1241`
+   * for a contact that is not subscribed, `405` over the contact limit, and `1235` when Newsletters is off.
+   *
+   * @example
+   * const { created, contact } = await prawnwire.contacts.upsert({
+   *   email: 'grace@example.org',
+   *   consentStatement: 'Ticked the newsletter box at checkout',
+   *   tags: ['customer'],
+   * })
+   */
+  async upsert(input: UpsertContactInput): Promise<UpsertContactResult> {
+    return upsertContactFromWire(await this.#t.request('POST', '/contacts', { body: upsertContactToWire(input) }))
+  }
+
+  /** Contacts by email address, paged, or one exact lookup with `email`. Needs `contacts:read`. */
+  async list(options: ListContactsOptions = {}): Promise<ContactList> {
+    return contactListFromWire(await this.#t.request('GET', '/contacts', { query: contactListOptionsToQuery(options) }))
+  }
+
+  /** The newest subscribers or the most recent leavers. Needs `contacts:read`. */
+  async recent(options: RecentContactsOptions): Promise<Contact[]> {
+    const wire = await this.#t.request<{ data: Parameters<typeof contactFromWire>[0][] }>('GET', '/contacts/recent', {
+      query: recentContactsToQuery(options),
+    })
+    return wire.data.map(contactFromWire)
+  }
+
+  /** One contact with its lists. Needs `contacts:read`. @throws {PrawnwireError} With code `1240` when there is no such contact. */
+  async get(contactId: string): Promise<Contact> {
+    return contactFromWire((await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('GET', contactPath(contactId))).data)
+  }
+
+  /** Add a tag to a subscribed contact. Needs `contacts:write`. */
+  async addTag(input: ContactTagInput): Promise<Contact> {
+    return contactFromWire(
+      (await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('POST', '/contacts/tags', { body: { email: input.email, tag: input.tag } })).data,
+    )
+  }
+
+  /** Remove a tag. It works for a contact that is not subscribed too. Needs `contacts:write`. */
+  async removeTag(input: ContactTagInput): Promise<Contact> {
+    return contactFromWire(
+      (await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('POST', '/contacts/tags/remove', { body: { email: input.email, tag: input.tag } })).data,
+    )
+  }
+}
+
+/** The organization's contact lists. Needs `contacts:read`. */
+export class ListsResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  async list(): Promise<MailingList[]> {
+    const wire = await this.#t.request<{ data: Parameters<typeof mailingListFromWire>[0][] }>('GET', '/lists')
+    return wire.data.map(mailingListFromWire)
+  }
+}
+
+/** The organization's contact fields. Needs `contacts:read`. */
+export class FieldsResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  async list(): Promise<ContactField[]> {
+    const wire = await this.#t.request<{ data: Parameters<typeof contactFieldFromWire>[0][] }>('GET', '/fields')
+    return wire.data.map(contactFieldFromWire)
+  }
+}
+
+/** Every tag in use, with how many contacts carry it. Needs `contacts:read`. */
+export class TagsResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  async list(): Promise<TagCount[]> {
+    const wire = await this.#t.request<{ data: Parameters<typeof tagCountFromWire>[0][] }>('GET', '/tags')
+    return wire.data.map(tagCountFromWire)
+  }
+}
+
+/** Webhook endpoints for Newsletters events. Needs `contacts:write`. For agent mailbox events see `agentWebhooks`. */
+export class HooksResource {
+  readonly #t: Transport
+
+  /** @internal */
+  constructor(transport: Transport) {
+    this.#t = transport
+  }
+
+  /** Subscribe an endpoint to one event. The `secret` that signs its deliveries is in this answer only. */
+  async create(input: CreateHookInput): Promise<Hook> {
+    return hookFromWire((await this.#t.request<{ data: Parameters<typeof hookFromWire>[0] }>('POST', '/hooks', { body: hookToWire(input) })).data)
+  }
+
+  /** Delete an endpoint with its pending deliveries. @throws {PrawnwireError} With code `1240` when there is no such hook. */
+  async delete(hookId: string): Promise<void> {
+    await this.#t.request('DELETE', `/hooks/${encodeURIComponent(hookId)}`)
   }
 }
 
@@ -564,8 +754,16 @@ export class Prawnwire {
   readonly suppressions: SuppressionsResource
   readonly domains: DomainsResource
   readonly members: MembersResource
+  readonly plans: PlansResource
+  readonly contacts: ContactsResource
+  readonly lists: ListsResource
+  readonly fields: FieldsResource
+  readonly tags: TagsResource
+  readonly hooks: HooksResource
   readonly agentMailboxes: AgentMailboxesResource
   readonly agentWebhooks: AgentWebhooksResource
+  /** Webhook helpers, such as `webhooks.verifySignature`. The same object the package exports as `webhooks`. */
+  readonly webhooks = webhooks
   readonly #t: Transport
 
   /**
@@ -587,12 +785,18 @@ export class Prawnwire {
     this.suppressions = new SuppressionsResource(this.#t)
     this.domains = new DomainsResource(this.#t)
     this.members = new MembersResource(this.#t)
+    this.plans = new PlansResource(this.#t)
+    this.contacts = new ContactsResource(this.#t)
+    this.lists = new ListsResource(this.#t)
+    this.fields = new FieldsResource(this.#t)
+    this.tags = new TagsResource(this.#t)
+    this.hooks = new HooksResource(this.#t)
     this.agentMailboxes = new AgentMailboxesResource(this.#t)
     this.agentWebhooks = new AgentWebhooksResource(this.#t)
   }
 
   /** The organization and key this client is authenticated as, including the key's scopes and whether it is a test key. */
   async me(): Promise<Me> {
-    return this.#t.request('GET', '/me')
+    return meFromWire(await this.#t.request('GET', '/me'))
   }
 }

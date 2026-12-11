@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { Prawnwire, PrawnwireError, type FetchLike, type PrawnwireOptions } from '../src/index'
+import { Prawnwire, PrawnwireError, VERSION, type FetchLike, type PrawnwireOptions } from '../src/index'
 import { startMock, type Mock, type Reply, type Recorded } from './mock-server'
 
 const KEY = 'pw_test_unit-test-key'
@@ -69,7 +69,7 @@ describe('constructor', () => {
 
   it('prefers an explicit key over the environment', async () => {
     process.env.PRAWNWIRE_API_KEY = 'pw_test_from-env'
-    mock = await startMock(() => ({ body: {} }))
+    mock = await startMock(() => ({ body: { org: {}, key: {} } }))
     await new Prawnwire('pw_test_explicit', { baseUrl: mock.url }).me()
     expect(mock.requests[0]?.headers.authorization).toBe('Bearer pw_test_explicit')
   })
@@ -89,7 +89,11 @@ describe('constructor', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0]?.url).toBe('https://example.test/v1/me')
     expect(calls[0]?.init.method).toBe('GET')
-    expect(calls[0]?.init.headers).toEqual({ Authorization: `Bearer ${KEY}`, Accept: 'application/json' })
+    expect(calls[0]?.init.headers).toEqual({
+      Authorization: `Bearer ${KEY}`,
+      Accept: 'application/json',
+      'User-Agent': `prawnwire-node/${VERSION}`,
+    })
   })
 })
 
@@ -241,6 +245,7 @@ describe('emails.list', () => {
     From: '"Ada" <ada@example.com>',
     Subject: 'Hello',
     Status: 'Sent',
+    Attachments: ['hello.txt'],
     TrackOpens: false,
     TrackLinks: 'None',
     Metadata: { plan: 'pro' },
@@ -277,6 +282,7 @@ describe('emails.list', () => {
           bcc: [{ email: 'bcc@example.org', name: null }],
           recipients: ['grace@example.org', 'bcc@example.org'],
           receivedAt: '2026-10-11T09:00:00.000Z',
+          attachments: ['hello.txt'],
           trackOpens: false,
           trackLinks: 'None',
           metadata: { plan: 'pro' },
@@ -391,10 +397,13 @@ describe('domains, members and me', () => {
   it('me returns the organization and key', async () => {
     const body = {
       org: { id: 'o1', name: 'Example', slug: 'example' },
-      key: { id: 'k1', name: 'CI', prefix: 'pw_test_abcd', scopes: ['email:send'], test: true },
+      key: { id: 'k1', name: 'CI', prefix: 'pw_test_abcd', scopes: ['email:send'], test: true, allowed_ips: ['203.0.113.7'], allowed_domains: ['example.com'] },
     }
     const client = await setup(() => ({ body }))
-    expect(await client.me()).toEqual(body)
+    expect(await client.me()).toEqual({
+      org: body.org,
+      key: { ...body.key, allowedIps: ['203.0.113.7'], allowedDomains: ['example.com'] },
+    })
     expect(mock!.requests[0]!.url).toBe('/v1/me')
   })
 })
