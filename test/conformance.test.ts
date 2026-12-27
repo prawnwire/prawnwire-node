@@ -11,6 +11,8 @@ interface Case {
   description: string
   client?: { apiKey?: string | null; env?: Record<string, string>; baseUrl?: string; timeoutMs?: number }
   operation: string
+  /** The path parameters of a Templates or Newsletters case, in order. The other inputs are the payload. */
+  pathParams?: string[]
   input: Record<string, any>
   request: ExpectedRequest | null
   response: PlannedResponse | null
@@ -108,6 +110,19 @@ const operations: Record<string, (c: Prawnwire, input: Input) => Promise<unknown
   'agentWebhooks.resend': (c, i) => c.agentWebhooks.resend(i.id, i.deliveryId),
 }
 
+/** The Templates and Newsletters operations share one shape (conformance README, 2.1): path parameters first, then the rest as one object. */
+function generic(operation: string, pathParams: string[]): (c: Prawnwire, input: Input) => Promise<unknown> {
+  const [namespace, method] = operation.split('.') as [string, string]
+  return (c, input) => {
+    const payload = Object.fromEntries(Object.entries(input).filter(([key]) => !pathParams.includes(key)))
+    const keys = Object.keys(payload)
+    const batch = keys.length === 1 && ['contacts', 'events', 'messages'].includes(keys[0]!) ? payload[keys[0]!] : payload
+    const args = [...pathParams.map((key) => input[key]), ...(keys.length ? [batch] : [])]
+    const resource = (c as unknown as Record<string, Record<string, (...a: unknown[]) => Promise<unknown>>>)[namespace]!
+    return resource[method]!(...args)
+  }
+}
+
 /** The neutral JSON form of a result: absent and `undefined` both mean "no value" and become `null` at the top. */
 const neutral = (value: unknown): unknown => (value === undefined ? null : JSON.parse(JSON.stringify(value)))
 
@@ -157,7 +172,7 @@ describe('conformance cases', () => {
       let outcome: { result: unknown } | { error: unknown }
       try {
         const client = new Prawnwire(apiKey ?? undefined, options)
-        const call = operations[testCase.operation]
+        const call = testCase.pathParams ? generic(testCase.operation, testCase.pathParams) : operations[testCase.operation]
         outcome = testCase.operation === 'client.construct' ? { result: null } : { result: neutral(await call!(client, revive(testCase.input) as Input)) }
       } catch (error) {
         outcome = { error }
@@ -166,7 +181,7 @@ describe('conformance cases', () => {
         else process.env.PRAWNWIRE_API_KEY = saved
       }
 
-      expect(testCase.operation === 'client.construct' || testCase.operation in operations, `no SDK call for ${testCase.operation}`).toBe(true)
+      expect(testCase.operation === 'client.construct' || testCase.pathParams !== undefined || testCase.operation in operations, `no SDK call for ${testCase.operation}`).toBe(true)
       expect(mock.mismatches, 'the request the mock saw').toEqual([])
       expect(mock.requestCount, 'request count').toBe(testCase.expect.requestCount ?? (testCase.operation === 'client.construct' ? 0 : 1))
 

@@ -6,6 +6,20 @@ All notable changes to this package are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+Every change is additive, except that a `Contact` now carries `userId`. The conformance suite is now 267 cases.
+
+### Added
+
+- Sending with templates: `emails.sendWithTemplate` and `emails.sendBatchWithTemplates`.
+- `templates.list`, `create`, `get`, `edit`, `delete`, `stats` and `validate`.
+- `events.send`, `batch`, `names` and `declare`.
+- `contacts.batch`, `delete`, `suppression` and `suppressionRemove`; contacts are found by `userId` as well as `email`, and `upsert` takes
+  `userId`, `language` and `subscribed`.
+- Resources for lists, fields, segments, forms, goals, folders, campaigns, flows, newsletter tools, themes, footers, components, assets and
+  sending addresses, and `suppressions.settings` and `updateSettings`.
+
 ## [0.3.0] - 2026-12-11
 
 Every change is additive. The shared conformance suite (168 cases and 19 webhook vectors) now runs in the tests.

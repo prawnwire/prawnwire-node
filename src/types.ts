@@ -304,7 +304,11 @@ export type ContactStatus = 'subscribed' | 'unsubscribed' | 'bounced' | 'complai
 export interface Contact {
   id: string
   email: string
+  /** Your own id for the contact, or `null`. */
+  userId: string | null
   name: string | null
+  /** The contact's language tag, such as `en` or `pt-BR`. Left out when the API sends none. */
+  language?: string | null
   status: ContactStatus
   tags: string[]
   /** Values by field key. The keys are yours and are never renamed. */
@@ -319,9 +323,16 @@ export interface Contact {
 
 /** Create a contact, or update the one with this email. A new contact needs `consentStatement`. */
 export interface UpsertContactInput {
-  email: string
+  /** Needed for a new contact. An existing one can be found by `userId` alone. */
+  email?: string
+  /** Your own id for the contact, unique in the organization. Send `email`, `userId` or both. */
+  userId?: string
   /** `null` clears the name. */
   name?: string | null
+  /** A language tag such as `en` or `pt-BR`. `null` clears it. */
+  language?: string | null
+  /** `false` keeps a new contact out of the audience, or unsubscribes an existing one. */
+  subscribed?: boolean
   /** Values by field key. A number is sent as its text and `null` clears the field. */
   fields?: Readonly<Record<string, string | number | null>>
   /** Added to the contact's tags. Up to 20. */
@@ -341,6 +352,8 @@ export interface UpsertContactResult {
 export interface ListContactsOptions {
   /** An exact lookup. It ignores every other option and the result has no `total`. */
   email?: string
+  /** An exact lookup by your own id, like `email`. */
+  userId?: string
   /** 1 to 200. The API defaults to 50. */
   limit?: number
   /** 0 to 10000. */
@@ -362,7 +375,9 @@ export interface RecentContactsOptions {
 }
 
 export interface ContactTagInput {
-  email: string
+  /** The contact's email, or its `userId`. Send one of them. */
+  email?: string
+  userId?: string
   tag: string
 }
 
@@ -779,4 +794,111 @@ export interface WebhookDelivery {
 export interface WebhookDeliveryList {
   deliveries: WebhookDelivery[]
   total: number
+}
+
+/** A message sent with a template: the single send fields without `subject`, `html` and `text`, plus the template and its model. */
+export interface TemplateMessage {
+  /** Sender on one of your verified domains, e.g. `"Ada <ada@example.com>"`. */
+  from: string
+  to: AddressInput
+  cc?: AddressInput
+  bcc?: AddressInput
+  replyTo?: AddressInput
+  /** The template's number. Send this or `templateAlias`. */
+  templateId?: number
+  /** The template's alias. Send this or `templateId`. */
+  templateAlias?: string
+  /** The values the template writes. Its keys are yours and are never renamed. */
+  templateModel: Readonly<Record<string, unknown>>
+  headers?: EmailHeaders
+  tag?: string
+  metadata?: Readonly<Record<string, string>>
+  attachments?: readonly Attachment[]
+  messageStream?: 'outbound'
+  /** Accepted and ignored. */
+  inlineCss?: boolean
+  addToContacts?: boolean
+}
+
+/** A template as the list and the write calls show it. */
+export interface TemplateSummary {
+  templateId: number
+  name: string
+  active: boolean
+  alias: string | null
+  templateType?: string
+  layoutTemplate?: null
+}
+
+/** A template with its content. */
+export interface Template extends TemplateSummary {
+  subject: string
+  htmlBody: string | null
+  textBody: string | null
+  associatedServerId?: number
+}
+
+export interface TemplateList {
+  totalCount: number
+  templates: TemplateSummary[]
+}
+
+export interface ListTemplatesOptions {
+  /** 1 to 500. The API defaults to 100. */
+  count?: number
+  offset?: number
+  /** `All`, `Standard` or `Layout`. `Layout` answers an empty list. */
+  templateType?: 'All' | 'Standard' | 'Layout'
+}
+
+/** What to create or change. When editing, send only the fields to change. */
+export interface TemplateWrite {
+  name?: string
+  /** Letters, digits, dots, dashes and underscores, starting with a letter. `null` clears it. */
+  alias?: string | null
+  /** The subject line. It may hold {{values}}. */
+  subject?: string
+  htmlBody?: string
+  textBody?: string
+}
+
+export interface TemplateStats {
+  templateId: number
+  sent: number
+  delivered: number
+  bounced: number
+}
+
+export interface TemplatePartCheck {
+  contentIsValid: boolean
+  renderedContent: string
+  validationErrors: { message: string; line: number; characterPosition: number }[]
+}
+
+export interface TemplateValidationInput {
+  subject?: string
+  htmlBody?: string
+  textBody?: string
+  /** Values to render the parts with. Its keys are yours. */
+  testRenderModel?: Readonly<Record<string, unknown>>
+}
+
+export interface TemplateValidation {
+  allContentIsValid: boolean
+  subject?: TemplatePartCheck | null
+  htmlBody?: TemplatePartCheck | null
+  textBody?: TemplatePartCheck | null
+  suggestedTemplateModel: Record<string, unknown>
+}
+
+/**
+ * An object the Newsletters calls take or return: campaigns, flows, segments and the rest. Its keys are the API's, in lowerCamelCase
+ * (`listId`, `createdAt`). Documents inside it (`blocks`, `steps`, `criteria`, `fields`, `properties`) keep their own names.
+ */
+export type Entity = Record<string, unknown>
+
+/** Paging for the calls that page. */
+export interface PageOptions {
+  limit?: number
+  offset?: number
 }
