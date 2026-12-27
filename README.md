@@ -60,6 +60,33 @@ for (const [index, result] of results.entries()) {
 }
 ```
 
+## Send with a template
+
+Write a template once, then send it with the values for each message. Create it with `templates.create` (or in the Console), and send it by number or by alias.
+
+```ts
+await prawnwire.templates.create({
+  name: 'Receipt',
+  alias: 'receipt',
+  subject: 'Receipt {{receipt_id}}',
+  htmlBody: '<p>Hi {{name}}, thanks for your order.</p>',
+})
+
+const { messageId } = await prawnwire.emails.sendWithTemplate({
+  from: 'Northwind <billing@example.com>',
+  to: 'ada@example.com',
+  templateAlias: 'receipt', // or templateId: 7
+  templateModel: { name: 'Ada', receipt_id: 'R-7' },
+})
+```
+
+A template message takes the same fields as `emails.send` except `subject`, `html` and `text`, plus `templateId` or `templateAlias`
+and `templateModel`. The keys of `templateModel` are yours and are never renamed. A value the template writes outside any section is
+required: leave it out and the call throws with code `1120`. `emails.sendBatchWithTemplates(messages)` sends up to 500 and returns one
+result per message, like `emails.sendBatch`.
+
+`templates.list`, `get`, `edit`, `delete`, `stats` and `validate` manage templates. They need the `templates` scope.
+
 ## Other methods
 
 | Call | Does | Key scope |
@@ -72,6 +99,7 @@ for (const [index, result] of results.entries()) {
 | `domains.list()` | The organization's domains | `domains:read` |
 | `members.list()` | The organization's members | `members:read` |
 | `plans.list()` | The public plans and Newsletters tiers | none |
+| `suppressions.settings(stream)`, `suppressions.updateSettings(stream, { hardBounceExpiryDays })` | How long hard bounces stay suppressed | `email:read`, `email:send` |
 | `me()` | The organization and key you are authenticated as, with its allowed IPs and domains | none |
 
 Outputs are camelCase: `messageId`, `submittedAt`, `to`, `message`, `totalCount`, `receivedAt`. The agent mailbox calls below use `{ error: { code, message } }` errors and snake_case on the wire, and are camelCase here too.
@@ -133,6 +161,29 @@ Someone who unsubscribed, bounced or complained is never resubscribed: the API a
 | `tags.list()` | Every tag with its contact count | `contacts:read` |
 | `hooks.create({ event, targetUrl })` | Subscribe an `https://` endpoint to one Newsletters event; the `secret` is in this answer only | `contacts:write` |
 | `hooks.delete(hookId)` | Delete an endpoint | `contacts:write` |
+
+### Events, audiences and campaigns
+
+The rest of the Newsletters API has one resource each. Names are lowerCamelCase (`listId`, `createdAt`); documents you write
+(`blocks`, `steps`, `criteria`, `fields`, `properties`) keep their own names. A call returns the object the API sent, without its `data` wrapper.
+
+| Resource | Calls |
+|---|---|
+| `events` | `send`, `batch`, `names`, `declare` |
+| `contacts` | `batch`, `delete`, `suppression`, `suppressionRemove`, plus the calls above (a contact is also found by `userId`) |
+| `lists`, `fields` | `get`, `create`, `update`, `delete`, `setFooter`; `fields.create`, `fields.delete` |
+| `segments`, `forms`, `goals` | `list`, `create`, `update`, `delete`; `segments.count` |
+| `folders` | `list`, `create`, `rename`, `delete`, `move` |
+| `campaigns` | `list`, `create`, `get`, `update`, `duplicate`, `submit`, `schedule`, `pause`, `resume`, `cancel`, `report`, `attachGoal` |
+| `flows` | `list`, `create`, `get`, `update`, `duplicate`, `turnOn`, `turnOff`, `pause`, `resume`, `stop`, `backfill`, `report` |
+| `newsletters` | `render`, `check`, `test` |
+| `themes`, `footers`, `components`, `assets` | `list`, `create`, `update`, `delete`, plus `setDefault`, `get` and `upload` where they apply |
+| `sendingAddresses` | `list` |
+
+```ts
+await prawnwire.events.send({ name: 'plan_upgraded', userId: 'usr_42', properties: { plan: 'pro' }, idempotencyKey: 'evt-1' })
+const campaign = await prawnwire.campaigns.get(campaignId)
+```
 
 ## Webhook signatures
 

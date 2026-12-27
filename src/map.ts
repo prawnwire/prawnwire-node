@@ -65,7 +65,9 @@ import type {
   TagCount,
   UpsertContactInput,
   UpsertContactResult,
+  TemplateMessage,
 } from './types'
+import { toWire } from './convert'
 
 /** Base64 without Buffer, so it runs on every runtime that has `btoa`. */
 export function toBase64(bytes: Uint8Array): string {
@@ -107,6 +109,22 @@ export function messageToWire(m: EmailMessage) {
     Attachments: m.attachments?.map(attachmentToWire),
     TrackOpens: m.trackOpens,
     MessageStream: m.messageStream,
+  }
+}
+
+/** A template message as the API's Postmark field names: the send rules of `messageToWire`, then the template fields. */
+export function templateMessageToWire(m: TemplateMessage) {
+  const { to, cc, bcc, replyTo, headers, attachments, metadata, templateModel, ...rest } = m
+  return {
+    ...(toWire(rest, 'email') as Record<string, unknown>),
+    To: addresses(to),
+    Cc: cc === undefined ? undefined : addresses(cc),
+    Bcc: bcc === undefined ? undefined : addresses(bcc),
+    ReplyTo: replyTo === undefined ? undefined : addresses(replyTo),
+    Headers: headers === undefined ? undefined : headersToWire(headers),
+    Attachments: attachments?.map(attachmentToWire),
+    Metadata: metadata,
+    TemplateModel: templateModel,
   }
 }
 
@@ -385,7 +403,9 @@ export const plansFromWire = (w: {
 interface WireContact {
   id: string
   email: string
+  user_id: string | null
   name: string | null
+  language?: string | null
   status: ContactStatus
   tags: string[]
   fields: Record<string, string>
@@ -398,7 +418,9 @@ interface WireContact {
 export const contactFromWire = (w: WireContact): Contact => ({
   id: w.id,
   email: w.email,
+  userId: w.user_id ?? null,
   name: w.name,
+  ...(w.language === undefined ? {} : { language: w.language }),
   status: w.status,
   tags: w.tags,
   fields: w.fields,
@@ -410,7 +432,10 @@ export const contactFromWire = (w: WireContact): Contact => ({
 
 export const upsertContactToWire = (i: UpsertContactInput) => ({
   email: i.email,
+  user_id: i.userId,
   name: i.name,
+  language: i.language,
+  subscribed: i.subscribed,
   fields: i.fields,
   tags: i.tags,
   lists: i.lists,
@@ -423,7 +448,7 @@ export const upsertContactFromWire = (w: { created: boolean; data: WireContact }
 })
 
 export const contactListOptionsToQuery = (o: ListContactsOptions) =>
-  query([['email', o.email], ['limit', o.limit], ['offset', o.offset], ['status', o.status], ['tag', o.tag]])
+  query([['email', o.email], ['user_id', o.userId], ['limit', o.limit], ['offset', o.offset], ['status', o.status], ['tag', o.tag]])
 
 export const recentContactsToQuery = (o: RecentContactsOptions) => query([['event', o.event], ['limit', o.limit]])
 

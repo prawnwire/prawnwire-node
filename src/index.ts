@@ -15,6 +15,22 @@ export {
   TagsResource,
   HooksResource,
 } from './client'
+export {
+  AssetsResource,
+  CampaignsResource,
+  ComponentsResource,
+  EventsResource,
+  FlowsResource,
+  FoldersResource,
+  FootersResource,
+  FormsResource,
+  GoalsResource,
+  NewslettersResource,
+  SegmentsResource,
+  SendingAddressesResource,
+  TemplatesResource,
+  ThemesResource,
+} from './resources'
 export { PrawnwireError } from './errors'
 export { VERSION } from './version'
 export { webhooks, verifyWebhookSignature } from './webhooks'
@@ -76,6 +92,18 @@ export type {
   UpsertContactInput,
   UpsertContactResult,
   VerifySignatureOptions,
+  Entity,
+  ListTemplatesOptions,
+  PageOptions,
+  Template,
+  TemplateList,
+  TemplateMessage,
+  TemplatePartCheck,
+  TemplateStats,
+  TemplateSummary,
+  TemplateValidation,
+  TemplateValidationInput,
+  TemplateWrite,
   WebhookEvent,
   BatchRefused,
   BatchResult,

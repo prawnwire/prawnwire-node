@@ -1,3 +1,4 @@
+import { fromWire, toWire, unwrapData, wireFromCamel, type WireStyle } from './convert'
 import { PrawnwireError } from './errors'
 import {
   agentLabelledFromWire,
@@ -26,6 +27,7 @@ import {
   recentContactsToQuery,
   suppressionFiltersToQuery,
   suppressionRequestToWire,
+  templateMessageToWire,
   tagCountFromWire,
   upsertContactFromWire,
   upsertContactToWire,
@@ -53,6 +55,22 @@ import {
   webhookDeliveryFromWire,
   webhookDeliveryListFromWire,
 } from './map'
+import {
+  AssetsResource,
+  CampaignsResource,
+  ComponentsResource,
+  EventsResource,
+  FlowsResource,
+  FoldersResource,
+  FootersResource,
+  FormsResource,
+  GoalsResource,
+  NewslettersResource,
+  SegmentsResource,
+  SendingAddressesResource,
+  TemplatesResource,
+  ThemesResource,
+} from './resources'
 import { VERSION } from './version'
 import { webhooks } from './webhooks'
 import type {
@@ -82,6 +100,7 @@ import type {
   CreatedAgentMailbox,
   CreatedAgentWebhookEndpoint,
   Domain,
+  Entity,
   EmailDetails,
   EmailList,
   EmailMessage,
@@ -108,6 +127,7 @@ import type {
   Suppression,
   SuppressionDeletion,
   TagCount,
+  TemplateMessage,
   UpdateAgentMailboxInput,
   UpdateAgentPolicyInput,
   UpsertContactInput,
@@ -167,9 +187,11 @@ function responseError(status: number, text: string, retryAfterHeader: string | 
 }
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
-type RequestOptions = { query?: Record<string, string>; body?: unknown; accept?: string }
+type RequestOptions = { query?: Record<string, string>; body?: unknown; accept?: string; headers?: Record<string, string> }
+type CallOptions = { style?: WireStyle; query?: object; body?: unknown; headers?: Record<string, string> }
 
-class Transport {
+/** @internal */
+export class Transport {
   readonly #apiKey: string
   readonly #baseUrl: string
   readonly #timeoutMs: number
@@ -195,6 +217,7 @@ class Transport {
       Authorization: `Bearer ${this.#apiKey}`,
       Accept: options.accept ?? 'application/json',
       'User-Agent': `prawnwire-node/${VERSION}`,
+      ...options.headers,
     }
     const init: Parameters<FetchLike>[1] = { method, headers }
     if (options.body !== undefined) {
@@ -236,6 +259,19 @@ class Transport {
       throw new PrawnwireError({ status, code: 'invalid_response', message: 'The API answered with a body that is not valid JSON.' })
     }
     return parsed.value as T
+  }
+
+  /**
+   * A call under the shared naming rules (see `convert.ts`): the body and the query go out in the wire's names, and the answer
+   * comes back in lowerCamelCase with a lone `data` unwrapped.
+   */
+  async call<T>(method: Method, path: string, options: CallOptions = {}): Promise<T> {
+    const style = options.style ?? 'snake'
+    const query: Record<string, string> = {}
+    for (const [key, value] of Object.entries(options.query ?? {})) if (value !== undefined) query[wireFromCamel(key, style)] = String(value)
+    const body = options.body === undefined ? undefined : toWire(options.body, style)
+    const wire = await this.request<unknown>(method, path, { query, body, headers: options.headers })
+    return unwrapData(fromWire(wire, style)) as T
   }
 
   /** A binary answer, such as an attachment. A refusal is still the API's JSON error. */
@@ -304,6 +340,37 @@ export class EmailsResource {
   }
 
   /**
+   * Send one message with a template. Give `templateId` or `templateAlias`, and a `templateModel` with the values the template writes.
+   * A value written outside any section is required: a model without it is refused.
+   *
+   * @throws {PrawnwireError} With code `1120` when the model lacks a value the template needs, `1121` for a list over 100 items, and
+   * the codes of `send`. Needs the `email:send` scope.
+   *
+   * @example
+   * await prawnwire.emails.sendWithTemplate({
+   *   from: 'Northwind <billing@example.com>',
+   *   to: 'ada@example.com',
+   *   templateAlias: 'receipt',
+   *   templateModel: { name: 'Ada', receipt_id: 'R-7' },
+   * })
+   */
+  async sendWithTemplate(message: TemplateMessage): Promise<SendResult> {
+    return sendFromWire(await this.#t.request('POST', '/email/withTemplate', { body: templateMessageToWire(message) }))
+  }
+
+  /**
+   * Send up to 500 template messages in one request. Resolves with one result per message, in order, like `sendBatch`.
+   *
+   * @throws {PrawnwireError} When the whole request fails.
+   */
+  async sendBatchWithTemplates(messages: readonly TemplateMessage[]): Promise<BatchResult[]> {
+    const wire = await this.#t.request<Parameters<typeof batchFromWire>[0][]>('POST', '/email/batchWithTemplates', {
+      body: { Messages: messages.map(templateMessageToWire) },
+    })
+    return wire.map(batchFromWire)
+  }
+
+  /**
    * List sent and queued messages, newest first. Needs the `email:read` scope.
    *
    * @example
@@ -367,6 +434,16 @@ export class SuppressionsResource {
       { body: suppressionRequestToWire(addresses) },
     )
     return wire.Suppressions.map(deletionFromWire)
+  }
+
+  /** How many days a hard bounce stays suppressed on a stream, `null` for ever. Needs the `email:read` scope. */
+  async settings(stream: string): Promise<{ hardBounceExpiryDays: number | null }> {
+    return this.#t.call('GET', `/message-streams/${encodeURIComponent(stream)}/suppressions/settings`, { style: 'email' })
+  }
+
+  /** Lift hard bounces after `hardBounceExpiryDays` days, or keep them with `null`. Needs the `email:send` scope. */
+  async updateSettings(stream: string, settings: { hardBounceExpiryDays: number | null }): Promise<{ hardBounceExpiryDays: number | null }> {
+    return this.#t.call('PUT', `/message-streams/${encodeURIComponent(stream)}/suppressions/settings`, { body: settings, style: 'email' })
   }
 }
 
@@ -467,15 +544,38 @@ export class ContactsResource {
   /** Add a tag to a subscribed contact. Needs `contacts:write`. */
   async addTag(input: ContactTagInput): Promise<Contact> {
     return contactFromWire(
-      (await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('POST', '/contacts/tags', { body: { email: input.email, tag: input.tag } })).data,
+      (await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('POST', '/contacts/tags', { body: { email: input.email, user_id: input.userId, tag: input.tag } })).data,
     )
   }
 
   /** Remove a tag. It works for a contact that is not subscribed too. Needs `contacts:write`. */
   async removeTag(input: ContactTagInput): Promise<Contact> {
     return contactFromWire(
-      (await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('POST', '/contacts/tags/remove', { body: { email: input.email, tag: input.tag } })).data,
+      (await this.#t.request<{ data: Parameters<typeof contactFromWire>[0] }>('POST', '/contacts/tags/remove', { body: { email: input.email, user_id: input.userId, tag: input.tag } })).data,
     )
+  }
+
+  /**
+   * Create or update up to 1,000 contacts. Resolves with one result per contact, in order: `{ index, ok, id }` or `{ index, ok: false, error }`.
+   * Needs `contacts:write`.
+   */
+  async batch(contacts: readonly UpsertContactInput[]): Promise<Entity[]> {
+    return this.#t.call('POST', '/contacts/batch', { body: { contacts } })
+  }
+
+  /** Delete a contact, found by `email` or `userId`. Needs `contacts:write`. */
+  async delete(who: { email?: string; userId?: string }): Promise<Entity> {
+    return this.#t.call('POST', '/contacts/delete', { body: who })
+  }
+
+  /** Why a contact is not subscribed, and whether you can subscribe it again. Needs `contacts:read`. */
+  async suppression(who: { email?: string; userId?: string }): Promise<Entity> {
+    return this.#t.call('GET', '/contacts/suppression', { query: who })
+  }
+
+  /** Subscribe a bounced contact again. Up to 100 a month; a complaint cannot be removed. Needs `contacts:write`. */
+  async suppressionRemove(who: { email?: string; userId?: string }): Promise<Entity> {
+    return this.#t.call('POST', '/contacts/suppression/remove', { body: who })
   }
 }
 
@@ -492,6 +592,29 @@ export class ListsResource {
     const wire = await this.#t.request<{ data: Parameters<typeof mailingListFromWire>[0][] }>('GET', '/lists')
     return wire.data.map(mailingListFromWire)
   }
+
+  /** One list. Needs `newsletters:read`. */
+  async get(listId: string): Promise<Entity> {
+    return this.#t.call('GET', `/lists/${encodeURIComponent(listId)}`)
+  }
+
+  /** Create a list. Needs `newsletters:write`. */
+  async create(input: Entity & { name: string }): Promise<Entity> {
+    return this.#t.call('POST', '/lists', { body: input })
+  }
+
+  async update(listId: string, changes: Entity): Promise<Entity> {
+    return this.#t.call('PATCH', `/lists/${encodeURIComponent(listId)}`, { body: changes })
+  }
+
+  async delete(listId: string): Promise<Entity> {
+    return this.#t.call('DELETE', `/lists/${encodeURIComponent(listId)}`)
+  }
+
+  /** Give the list a footer, or the default one again with `footerId: null`. */
+  async setFooter(listId: string, input: { footerId: string | null }): Promise<Entity> {
+    return this.#t.call('PUT', `/lists/${encodeURIComponent(listId)}/footer`, { body: input })
+  }
 }
 
 /** The organization's contact fields. Needs `contacts:read`. */
@@ -506,6 +629,16 @@ export class FieldsResource {
   async list(): Promise<ContactField[]> {
     const wire = await this.#t.request<{ data: Parameters<typeof contactFieldFromWire>[0][] }>('GET', '/fields')
     return wire.data.map(contactFieldFromWire)
+  }
+
+  /** Add a field. `type` is `text`, `number` or `date`. Needs `contacts:write`. */
+  async create(input: ContactField): Promise<Entity> {
+    return this.#t.call('POST', '/fields', { body: input })
+  }
+
+  /** Remove a field and its values. Needs `contacts:write`. */
+  async delete(key: string): Promise<Entity> {
+    return this.#t.call('DELETE', `/fields/${encodeURIComponent(key)}`)
   }
 }
 
@@ -762,6 +895,20 @@ export class Prawnwire {
   readonly hooks: HooksResource
   readonly agentMailboxes: AgentMailboxesResource
   readonly agentWebhooks: AgentWebhooksResource
+  readonly templates: TemplatesResource
+  readonly events: EventsResource
+  readonly segments: SegmentsResource
+  readonly forms: FormsResource
+  readonly goals: GoalsResource
+  readonly folders: FoldersResource
+  readonly campaigns: CampaignsResource
+  readonly flows: FlowsResource
+  readonly newsletters: NewslettersResource
+  readonly themes: ThemesResource
+  readonly components: ComponentsResource
+  readonly footers: FootersResource
+  readonly assets: AssetsResource
+  readonly sendingAddresses: SendingAddressesResource
   /** Webhook helpers, such as `webhooks.verifySignature`. The same object the package exports as `webhooks`. */
   readonly webhooks = webhooks
   readonly #t: Transport
@@ -793,6 +940,20 @@ export class Prawnwire {
     this.hooks = new HooksResource(this.#t)
     this.agentMailboxes = new AgentMailboxesResource(this.#t)
     this.agentWebhooks = new AgentWebhooksResource(this.#t)
+    this.templates = new TemplatesResource(this.#t)
+    this.events = new EventsResource(this.#t)
+    this.segments = new SegmentsResource(this.#t)
+    this.forms = new FormsResource(this.#t)
+    this.goals = new GoalsResource(this.#t)
+    this.folders = new FoldersResource(this.#t)
+    this.campaigns = new CampaignsResource(this.#t)
+    this.flows = new FlowsResource(this.#t)
+    this.newsletters = new NewslettersResource(this.#t)
+    this.themes = new ThemesResource(this.#t)
+    this.components = new ComponentsResource(this.#t)
+    this.footers = new FootersResource(this.#t)
+    this.assets = new AssetsResource(this.#t)
+    this.sendingAddresses = new SendingAddressesResource(this.#t)
   }
 
   /** The organization and key this client is authenticated as, including the key's scopes and whether it is a test key. */
